@@ -1,0 +1,264 @@
+name: "DataVow — Data Contract Validation"
+description: "Validate data against YAML contracts. A solemn vow on your data."
+author: "Ludovic Schmetz"
+
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  contracts:
+    description: "Path to contracts directory or glob pattern (e.g., contracts/*.yaml)"
+    required: true
+    default: "contracts"
+  source:
+    description: "Path to data sources directory. Files matched by name convention (contracts/orders.yaml → source/orders.csv)"
+    required: true
+    default: "data"
+  fail-on:
+    description: "Fail threshold: 'critical' (default), 'warning', or 'never'"
+    required: false
+    default: "critical"
+  python-version:
+    description: "Python version to use"
+    required: false
+    default: "3.12"
+  datavow-version:
+    description: "DataVow version to install (e.g., '0.1.0' or 'latest')"
+    required: false
+    default: "latest"
+  generate-report:
+    description: "Generate HTML reports and upload as artifact ('true' or 'false')"
+    required: false
+    default: "true"
+  report-format:
+    description: "Report format: 'html' or 'markdown'"
+    required: false
+    default: "html"
+  comment-on-pr:
+    description: "Post Vow Score summary as PR comment ('true' or 'false')"
+    required: false
+    default: "false"
+
+outputs:
+  score:
+    description: "Average Vow Score across all contracts (0-100)"
+    value: ${{ steps.validate.outputs.score }}
+  verdict:
+    description: "Overall verdict (Vow Kept / Strained / Broken / Shattered)"
+    value: ${{ steps.validate.outputs.verdict }}
+  exit-code:
+    description: "Validation exit code (0 = pass, 1 = fail)"
+    value: ${{ steps.validate.outputs.exit_code }}
+  report-path:
+    description: "Path to generated reports directory"
+    value: ${{ steps.report.outputs.report_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Cache pip packages
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/pip
+        key: datavow-pip-${{ inputs.python-version }}-${{ inputs.datavow-version }}
+        restore-keys: |
+          datavow-pip-${{ inputs.python-version }}-
+
+    - name: Install DataVow
+      shell: bash
+      run: |
+        if [ "${{ inputs.datavow-version }}" = "latest" ]; then
+          pip install datavow
+        else
+          pip install datavow==${{ inputs.datavow-version }}
+        fi
+        echo "Installed $(datavow --version)"
+
+    - name: Resolve contracts path
+      id: resolve
+      shell: bash
+      run: |
+        CONTRACTS_INPUT="${{ inputs.contracts }}"
+
+        # If it's a directory, use it directly
+        if [ -d "$CONTRACTS_INPUT" ]; then
+          echo "contracts_dir=$CONTRACTS_INPUT" >> "$GITHUB_OUTPUT"
+          echo "mode=directory" >> "$GITHUB_OUTPUT"
+        else
+          # It's a glob — resolve the parent directory
+          FIRST_MATCH=$(ls $CONTRACTS_INPUT 2>/dev/null | head -1)
+          if [ -z "$FIRST_MATCH" ]; then
+            echo "::error::No contracts found matching '$CONTRACTS_INPUT'"
+            exit 1
+          fi
+          DIR=$(dirname "$FIRST_MATCH")
+          echo "contracts_dir=$DIR" >> "$GITHUB_OUTPUT"
+          echo "mode=glob" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Validate contracts
+      id: validate
+      shell: bash
+      run: |
+        set +e
+
+        FAIL_ON="${{ inputs.fail-on }}"
+        CONTRACTS_DIR="${{ steps.resolve.outputs.contracts_dir }}"
+        SOURCE_DIR="${{ inputs.source }}"
+
+        if [ "$FAIL_ON" = "never" ]; then
+          FAIL_FLAG="--fail-on=critical"
+        else
+          FAIL_FLAG="--fail-on=$FAIL_ON"
+        fi
+
+        # Capture output for PR comment
+        OUTPUT=$(datavow ci "$CONTRACTS_DIR" "$SOURCE_DIR" $FAIL_FLAG 2>&1)
+        EXIT_CODE=$?
+
+        echo "$OUTPUT"
+
+        # Extract score from output (line: "Summary: ... Average score: XX/100")
+        SCORE=$(echo "$OUTPUT" | grep -oP 'Average score: \K[0-9]+' || echo "0")
+
+        # Determine verdict from score
+        if [ "$SCORE" -ge 95 ]; then
+          VERDICT="Vow Kept"
+        elif [ "$SCORE" -ge 80 ]; then
+          VERDICT="Vow Strained"
+        elif [ "$SCORE" -ge 50 ]; then
+          VERDICT="Vow Broken"
+        else
+          VERDICT="Vow Shattered"
+        fi
+
+        echo "score=$SCORE" >> "$GITHUB_OUTPUT"
+        echo "verdict=$VERDICT" >> "$GITHUB_OUTPUT"
+        echo "exit_code=$EXIT_CODE" >> "$GITHUB_OUTPUT"
+
+        # Save output for PR comment
+        echo "$OUTPUT" > /tmp/datavow-output.txt
+
+        # If fail-on is 'never', always exit 0
+        if [ "$FAIL_ON" = "never" ]; then
+          exit 0
+        fi
+
+        exit $EXIT_CODE
+
+    - name: Generate reports
+      id: report
+      if: inputs.generate-report == 'true' && always()
+      shell: bash
+      run: |
+        CONTRACTS_DIR="${{ steps.resolve.outputs.contracts_dir }}"
+        SOURCE_DIR="${{ inputs.source }}"
+        FORMAT="${{ inputs.report-format }}"
+        EXT="html"
+        if [ "$FORMAT" = "markdown" ] || [ "$FORMAT" = "md" ]; then
+          EXT="md"
+          FORMAT="markdown"
+        fi
+
+        mkdir -p datavow-reports
+
+        for contract in "$CONTRACTS_DIR"/*.yaml "$CONTRACTS_DIR"/*.yml; do
+          [ -f "$contract" ] || continue
+          name=$(basename "$contract" | sed 's/\.\(yaml\|yml\)$//')
+
+          # Find matching source
+          source=""
+          for src_ext in csv parquet json jsonl ndjson tsv; do
+            if [ -f "$SOURCE_DIR/${name}.${src_ext}" ]; then
+              source="$SOURCE_DIR/${name}.${src_ext}"
+              break
+            fi
+          done
+
+          if [ -n "$source" ]; then
+            datavow report "$contract" "$source" \
+              --format "$FORMAT" \
+              -o "datavow-reports/${name}-report.${EXT}" 2>/dev/null || true
+          fi
+        done
+
+        echo "report_path=datavow-reports" >> "$GITHUB_OUTPUT"
+
+    - name: Upload reports artifact
+      if: inputs.generate-report == 'true' && always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: datavow-reports
+        path: datavow-reports/
+        if-no-files-found: ignore
+
+    - name: Comment on PR
+      if: inputs.comment-on-pr == 'true' && github.event_name == 'pull_request' && always()
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          const score = '${{ steps.validate.outputs.score }}';
+          const verdict = '${{ steps.validate.outputs.verdict }}';
+          const exitCode = '${{ steps.validate.outputs.exit_code }}';
+
+          let emoji = '✅';
+          if (parseInt(score) < 95) emoji = '⚠️';
+          if (parseInt(score) < 80) emoji = '🔧';
+          if (parseInt(score) < 50) emoji = '❌';
+
+          let output = '';
+          try {
+            output = fs.readFileSync('/tmp/datavow-output.txt', 'utf8');
+          } catch (e) {
+            output = 'No output captured.';
+          }
+
+          const body = [
+            `## ${emoji} DataVow — ${verdict}`,
+            '',
+            `**Vow Score:** ${score}/100`,
+            '',
+            '<details>',
+            '<summary>Validation details</summary>',
+            '',
+            '```',
+            output.trim(),
+            '```',
+            '',
+            '</details>',
+            '',
+            `> *Validated by [DataVow](https://github.com/ludovicschmetz-stack/datavow) — A solemn vow on your data.*`,
+          ].join('\n');
+
+          // Find existing DataVow comment
+          const { data: comments } = await github.rest.issues.listComments({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            issue_number: context.issue.number,
+          });
+          const existing = comments.find(c =>
+            c.body.includes('DataVow') && c.user.type === 'Bot'
+          );
+
+          if (existing) {
+            await github.rest.issues.updateComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: existing.id,
+              body,
+            });
+          } else {
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
+          }
